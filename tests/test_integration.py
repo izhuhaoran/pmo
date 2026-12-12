@@ -93,32 +93,45 @@ print(f"Echo test with args: {sys.argv[1:]}")
         # 启动快速完成的服务
         result = manager.start('quick-echo')
         assert result is True
-        
-        # 检查服务日志
-        time.sleep(1)  # 给一点时间让日志写入
+
+        # 检查服务日志（轮询等待，解释器启动在慢速文件系统上可能超过 1s）
         log_path = manager.log_dir / 'quick-echo-out.log'
-        assert log_path.exists()
-        with open(log_path, 'r') as f:
-            content = f.read()
-            assert "Echo test with args" in content
+        deadline = time.time() + 20
+        content = ""
+        while time.time() < deadline:
+            if log_path.exists():
+                with open(log_path, 'r') as f:
+                    content = f.read()
+                if "Echo test with args" in content:
+                    break
+            time.sleep(0.2)
+        assert "Echo test with args" in content
         
         # 启动长期运行的服务
         result = manager.start('long-running')
         assert result is True
         
-        # 验证服务正在运行
-        time.sleep(1)
+        # 验证服务正在运行（轮询等待进程真正启动）
+        deadline = time.time() + 20
+        while time.time() < deadline and not manager.is_running('long-running'):
+            time.sleep(0.2)
         pid = manager.get_service_pid('long-running')
         assert pid is not None
         assert manager.is_running('long-running')
-        
-        # 检查输出文件是否创建并有内容
-        time.sleep(2)
-        assert output_file.exists()
-        with open(output_file, 'r') as f:
-            content = f.read()
-            assert "Service started" in content
-            assert "Timestamp" in content
+
+        # 检查输出文件是否创建并有内容（脚本启动后先写 Service started，
+        # 1s 后写第一条 Timestamp；慢速文件系统上启动本身可能需要数秒）
+        deadline = time.time() + 20
+        content = ""
+        while time.time() < deadline:
+            if output_file.exists():
+                with open(output_file, 'r') as f:
+                    content = f.read()
+                if "Service started" in content and "Timestamp" in content:
+                    break
+            time.sleep(0.2)
+        assert "Service started" in content
+        assert "Timestamp" in content
         
         # 停止服务
         result = manager.stop('long-running')

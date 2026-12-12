@@ -1,0 +1,54 @@
+# Orchestration example: serve -> ready -> bench sweep -> stop.
+#
+# The serve task is a placeholder (python http.server); replace cmd/ready with
+# your real service entry and one-shot readiness probe. PMO owns the probe
+# retries and ready_timeout; the probe itself checks once.
+
+run_serve_base:
+  cmd: python -m http.server ${port:-8000}
+  env:
+    port: 8000
+  ready: bash -c 'curl --fail --silent --output /dev/null --max-time 2 http://127.0.0.1:${port:-8000}/'
+  ready_timeout: 120
+  ready_poll_interval: 1
+  merge_logs: true
+  log_with_timestamp: true
+
+run_serve_and_bench_base:
+  extends: run_serve_base
+  pipeline_after_ready: [bench_example]
+  stop_after_pipeline: true
+  pipeline_sleep: 0
+  pipeline_poll_interval: 1
+
+run_serve_and_bench_example:
+  extends: run_serve_and_bench_base
+  env:
+    exp_name: demo
+
+# One process/log per setting; the 2 x 2 combinations run sequentially.
+bench_example:
+  cmd: bash -c 'echo "bench concurrency=${bench_concurrency} outlen=${bench_outlen}"; sleep 2'
+  env:
+    exp_name: demo
+  pipeline_sweep:
+    bench_concurrency: [1, 32]
+    bench_outlen: [128, 512]
+  pipeline_sleep: 0
+  pipeline_poll_interval: 1
+  merge_logs: true
+  log_with_timestamp: true
+
+# Keep the service after the benches instead of stopping it:
+run_serve_and_bench_keep:
+  extends: run_serve_and_bench_example
+  stop_after_pipeline: false
+
+# Sequential experiment groups: each group serves -> readies -> benches -> stops
+# before the next group starts. Stopping one group aborts the remaining groups.
+experiments_example:
+  pipeline: [run_serve_and_bench_example]
+  pipeline_sleep: 0
+  pipeline_poll_interval: 1
+  merge_logs: true
+  log_with_timestamp: true

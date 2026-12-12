@@ -134,12 +134,19 @@ def setup_arg_parser() -> argparse.ArgumentParser:
     pipeline_parser = subparsers.add_parser('pipeline', help=f'{Emojis.START} Run tasks sequentially (start, wait, stop, next)')
     pipeline_parser.add_argument('service', nargs='+',
                                 help='Service names or IDs to run in order')
-    pipeline_parser.add_argument('--sleep', type=int, default=5,
+    pipeline_parser.add_argument('--sleep', type=float, default=5,
                                 help='Seconds to sleep between tasks (default: 5)')
     pipeline_parser.add_argument('--flush', action='store_true',
                                 help='Flush logs before each task')
-    pipeline_parser.add_argument('--poll-interval', type=int, default=10,
+    pipeline_parser.add_argument('--poll-interval', type=float, default=10,
                                 help='Seconds between status polls (default: 10)')
+
+    # Orchestrate command (internal: generated cmd of ready/pipeline groups)
+    orchestrate_parser = subparsers.add_parser(
+        'orchestrate',
+        help=f'{Emojis.START} Run a serve -> ready -> pipeline -> stop group (internal)')
+    orchestrate_parser.add_argument('service',
+                                    help='Public group task name (the task with ready/pipeline_after_ready)')
 
     return parser
 
@@ -767,35 +774,44 @@ def resolve_multiple_services(manager: ServiceManager, service_specs: List[str])
     
     return resolved_services
 
-def handle_pipeline(manager: ServiceManager, log_manager: LogManager, args) -> bool:
-    """Run tasks sequentially: start -> wait for exit -> stop -> next."""
+def run_pipeline(manager: ServiceManager, log_manager: LogManager, service_names: List[str],
+                 sleep_between: float = 5, flush_before: bool = False,
+                 poll_interval: float = 10, stop_extra=None, alive_check=None) -> bool:
+    """Run tasks sequentially: start -> wait for exit -> stop -> next.
+
+    A task exiting non-zero aborts the sequence, so a failed or manually
+    stopped group also aborts any outer pipeline waiting on it.
+
+    Args:
+        stop_extra: optional cleanup callback invoked on SIGTERM /
+            KeyboardInterrupt in addition to stopping the current task
+            (orchestration uses it to also stop the serve sub-task).
+        alive_check: optional predicate polled while waiting for a task;
+            when it turns False the current task is stopped and the
+            sequence aborts (e.g. the served process died mid-bench).
+    """
     import psutil
     import signal as _signal
 
-    service_names = resolve_multiple_services(manager, args.service)
-    if not service_names:
-        print_warning("No valid services specified.")
-        return False
-
-    sleep_between = args.sleep
-    flush_before = args.flush
-    poll_interval = args.poll_interval
     total = len(service_names)
-
     console.print(f"{Emojis.START} Sequential run: {total} task(s): {', '.join(service_names)}")
     console.print(f"[dim]sleep={sleep_between}s  flush={flush_before}  poll={poll_interval}s[/]")
     console.print()
 
     seq_start = time.time()
     interrupted = False
+    failed = False
     current_task = [None]
+    idx = 0
 
-    # SIGTERM handler: stop current sub-task before exiting
+    # SIGTERM handler: stop current sub-task (and extra cleanup) before exiting
     def _on_sigterm(signum, frame):
         task = current_task[0]
         console.print(f"\n{Emojis.STOP} SIGTERM received, cleaning up '{task}'...")
         if task and manager.is_running(task):
             manager.stop(task)
+        if stop_extra:
+            stop_extra()
         sys.exit(130)
 
     prev_sigterm = _signal.signal(_signal.SIGTERM, _on_sigterm)
@@ -832,14 +848,31 @@ def handle_pipeline(manager: ServiceManager, log_manager: LogManager, args) -> b
             console.print(f"[dim]PID: {pid}, waiting for completion...[/]")
 
             # Wait for process to exit
+            exit_code = None
+            last_pid = None
             try:
                 while True:
                     current_pid = manager.get_service_pid(name)
                     if current_pid is None:
+                        # The pid file may have been cleaned up by an external
+                        # `pmo stop`. We are still the parent: reap our child
+                        # non-blockingly to recover its exit code, so a stopped
+                        # task aborts the sequence instead of looking successful.
+                        if last_pid is not None:
+                            try:
+                                exit_code = psutil.Process(last_pid).wait(timeout=0)
+                            except (psutil.NoSuchProcess, psutil.TimeoutExpired):
+                                pass
+                        break
+                    last_pid = current_pid
+                    if alive_check is not None and not alive_check():
+                        console.print(f"[red]Watched service died during '{name}', aborting sequence.[/]")
+                        manager.stop(name)
+                        interrupted = True
                         break
                     try:
                         proc = psutil.Process(current_pid)
-                        proc.wait(timeout=poll_interval)
+                        exit_code = proc.wait(timeout=poll_interval)
                         break
                     except psutil.TimeoutExpired:
                         elapsed = int(time.time() - task_start)
@@ -849,6 +882,8 @@ def handle_pipeline(manager: ServiceManager, log_manager: LogManager, args) -> b
             except KeyboardInterrupt:
                 console.print(f"\n{Emojis.STOP} Interrupted during '{name}', stopping...")
                 manager.stop(name)
+                if stop_extra:
+                    stop_extra()
                 interrupted = True
                 continue
 
@@ -859,6 +894,15 @@ def handle_pipeline(manager: ServiceManager, log_manager: LogManager, args) -> b
                 console.print(f"[yellow]Ensuring cleanup for '{name}'...[/]")
                 manager.stop(name)
 
+            if interrupted:
+                break
+
+            # Non-zero exit (failure or external stop) aborts the sequence
+            if exit_code not in (None, 0):
+                print_error(f"[{idx}/{total}] '{name}' exited with code {exit_code}, aborting sequence.")
+                failed = True
+                break
+
             print_success(f"[{idx}/{total}] '{name}' completed in {task_elapsed}s")
 
             # Sleep between tasks (skip after last)
@@ -868,6 +912,8 @@ def handle_pipeline(manager: ServiceManager, log_manager: LogManager, args) -> b
                     time.sleep(sleep_between)
                 except KeyboardInterrupt:
                     console.print(f"\n{Emojis.STOP} Interrupted during sleep, stopping sequence.")
+                    if stop_extra:
+                        stop_extra()
                     interrupted = True
 
     finally:
@@ -879,9 +925,192 @@ def handle_pipeline(manager: ServiceManager, log_manager: LogManager, args) -> b
     if interrupted:
         print_warning(f"Sequence interrupted after {idx}/{total} tasks ({total_elapsed}s total)")
         return False
+    elif failed:
+        print_warning(f"Sequence aborted after {idx}/{total} tasks ({total_elapsed}s total)")
+        return False
     else:
         print_success(f"All {total} tasks completed ({total_elapsed}s total)")
         return True
+
+def handle_pipeline(manager: ServiceManager, log_manager: LogManager, args) -> bool:
+    """Run tasks sequentially: start -> wait for exit -> stop -> next."""
+    service_names = resolve_multiple_services(manager, args.service)
+    if not service_names:
+        print_warning("No valid services specified.")
+        return False
+    return run_pipeline(manager, log_manager, service_names,
+                        sleep_between=args.sleep, flush_before=args.flush,
+                        poll_interval=args.poll_interval)
+
+def wait_until_ready(manager: ServiceManager, service_name: str, config: Dict, env: Dict) -> bool:
+    """Retry the configured ready probe until it passes or ready_timeout.
+
+    `ready` is a one-shot shell probe (e.g. `bash check_vllm_ready.sh`); a
+    top-level `ready_url` without `ready` synthesizes a curl probe instead.
+    PMO owns the retry loop and the readiness timeout; the probe checks once.
+    Returns False on timeout or if the service process dies before ready.
+    """
+    import shlex
+    import subprocess
+    from pmo.util import substitute_env_vars
+    from pmo.service import (DEFAULT_READY_TIMEOUT, DEFAULT_READY_POLL_INTERVAL,
+                             DEFAULT_READY_PROBE_TIMEOUT)
+
+    ready_cmd = config.get("ready")
+    if not ready_cmd and config.get("ready_url"):
+        url = str(config["ready_url"])
+        ready_cmd = ("curl --fail --silent --show-error --output /dev/null "
+                     f"--max-time 2 {shlex.quote(url)}")
+    if not ready_cmd:
+        return True
+
+    timeout = float(config.get("ready_timeout", DEFAULT_READY_TIMEOUT))
+    poll = max(float(config.get("ready_poll_interval", DEFAULT_READY_POLL_INTERVAL)), 0.05)
+    probe_timeout = max(float(config.get("ready_probe_timeout", DEFAULT_READY_PROBE_TIMEOUT)), 0.1)
+    cwd = config.get("cwd")
+    ready_cmd = substitute_env_vars(str(ready_cmd), env)
+
+    console.print(f"{Emojis.INFO} Waiting for '{service_name}' ready: {escape(str(ready_cmd))} "
+                  f"(timeout={timeout:g}s, poll={poll:g}s)")
+    started = time.time()
+    deadline = started + timeout
+    last_heartbeat = started
+    attempts = 0
+    while True:
+        if not manager.is_alive(service_name):
+            print_error(f"Service '{service_name}' exited before becoming ready.")
+            return False
+        attempts += 1
+        try:
+            result = subprocess.run(ready_cmd, shell=True, env=env, cwd=cwd,
+                                    capture_output=True, text=True, timeout=probe_timeout)
+            if result.returncode == 0:
+                console.print(f"[green]✓[/] '{service_name}' ready after "
+                              f"{int(time.time() - started)}s ({attempts} probe(s))")
+                return True
+            logger.debug(f"Ready probe #{attempts} for '{service_name}' failed "
+                         f"(rc={result.returncode}): {(result.stderr or result.stdout or '').strip()[:200]}")
+        except subprocess.TimeoutExpired:
+            logger.debug(f"Ready probe #{attempts} for '{service_name}' timed out after {probe_timeout:g}s")
+        now = time.time()
+        if now >= deadline:
+            print_error(f"Service '{service_name}' not ready within {timeout:g}s "
+                        f"({attempts} probe(s)); giving up.")
+            return False
+        if now - last_heartbeat >= 30:
+            console.print(f"[dim]  waiting for '{service_name}' ready... "
+                          f"{int(now - started)}s/{int(timeout)}s[/]")
+            last_heartbeat = now
+        time.sleep(min(poll, max(deadline - now, 0.0)))
+
+def handle_orchestrate(manager: ServiceManager, log_manager: LogManager, args) -> bool:
+    """Run a serve -> ready -> pipeline_after_ready -> stop group.
+
+    The public task name tracks this wrapper process (orchestration log);
+    the real service runs as the generated sub-task `_<name>__service` with
+    its own log. `stop_after_pipeline: true` stops the service once the
+    pipeline completes; false keeps the service and waits. Stopping the
+    public task name stops the whole group (ServiceManager.stop).
+    """
+    import signal as _signal
+    import psutil
+    from pmo.service import DEFAULT_READY_TIMEOUT
+
+    name = args.service
+    if name not in manager.services:
+        print_error(f"Service '{name}' not found in configuration.")
+        return False
+    conf = manager.services[name]
+    service_sub = f"_{name}__service"
+    if service_sub not in manager.services:
+        print_error(f"Service '{name}' is not an orchestration group (missing '{service_sub}').")
+        return False
+    sub_conf = manager.services[service_sub]
+
+    tasks = conf.get("pipeline_after_ready") or []
+    if isinstance(tasks, str):
+        tasks = [t.strip() for t in tasks.split(",")]
+    tasks = [t for t in tasks if t]
+    missing = [t for t in tasks if t not in manager.services]
+    if missing:
+        print_error(f"pipeline_after_ready references unknown task(s): {', '.join(missing)}")
+        return False
+    stop_after = bool(conf.get("stop_after_pipeline", True))
+    poll = max(float(conf.get("pipeline_poll_interval", 10)), 0.05)
+
+    console.print(f"{Emojis.START} Orchestration group '{name}':")
+    console.print(f"[dim]  service: {service_sub}[/]")
+    if conf.get("ready") or conf.get("ready_url"):
+        console.print(f"[dim]  ready_timeout: {conf.get('ready_timeout', DEFAULT_READY_TIMEOUT)}s[/]")
+    if tasks:
+        console.print(f"[dim]  pipeline_after_ready: {', '.join(tasks)}  "
+                      f"stop_after_pipeline: {stop_after}[/]")
+
+    # SIGTERM outside the pipeline phase (ready wait / keep-wait): stop the
+    # service sub-task. During run_pipeline its own handler additionally
+    # stops the current pipeline task via stop_extra.
+    def _on_sigterm(signum, frame):
+        console.print(f"\n{Emojis.STOP} SIGTERM received, stopping group '{name}'...")
+        manager.stop(service_sub)
+        sys.exit(130)
+
+    prev_sigterm = _signal.signal(_signal.SIGTERM, _on_sigterm)
+    try:
+        # Stop a stale service from a previous run
+        if manager.is_running(service_sub):
+            console.print(f"[yellow]Service '{service_sub}' already running, stopping first...[/]")
+            manager.stop(service_sub)
+            time.sleep(1)
+
+        if not manager.start(service_sub):
+            print_error(f"Failed to start '{service_sub}'.")
+            return False
+
+        env = manager.build_service_env(sub_conf)
+        if not wait_until_ready(manager, service_sub, conf, env):
+            manager.stop(service_sub)
+            return False
+
+        if tasks:
+            ok = run_pipeline(manager, log_manager, tasks,
+                              sleep_between=float(conf.get("pipeline_sleep", 5)),
+                              flush_before=bool(conf.get("pipeline_flush", False)),
+                              poll_interval=poll,
+                              stop_extra=lambda: manager.stop(service_sub),
+                              alive_check=lambda: manager.is_alive(service_sub))
+            if not ok:
+                manager.stop(service_sub)
+                print_error(f"Group '{name}' aborted; service '{service_sub}' stopped.")
+                return False
+
+        if tasks and stop_after:
+            manager.stop(service_sub)
+            print_success(f"Group '{name}' completed: pipeline done, service stopped.")
+            return True
+
+        # stop_after_pipeline: false (or no pipeline): keep the service and wait.
+        console.print(f"{Emojis.INFO} Keeping '{service_sub}' running; waiting for exit or stop...")
+        pid = manager.get_service_pid(service_sub)
+        proc = psutil.Process(pid) if pid else None
+        last_heartbeat = time.time()
+        while proc is not None:
+            try:
+                code = proc.wait(timeout=max(poll, 1))
+                console.print(f"{Emojis.INFO} Service '{service_sub}' exited (code={code}).")
+                return code in (0, None)
+            except psutil.TimeoutExpired:
+                if time.time() - last_heartbeat >= 60:
+                    console.print(f"[dim]  '{service_sub}' still running...[/]")
+                    last_heartbeat = time.time()
+            except psutil.NoSuchProcess:
+                return True
+        return True
+    except KeyboardInterrupt:
+        console.print(f"\n{Emojis.STOP} Interrupted, stopping group '{name}'...")
+        manager.stop(service_sub)
+        return False
+    finally:
+        _signal.signal(_signal.SIGTERM, prev_sigterm)
 
 def main():
     """CLI application entry point"""
@@ -928,6 +1157,8 @@ def main():
             success = handle_flush(service_manager, log_manager, args.service)
         elif args.command == 'pipeline':
             success = handle_pipeline(service_manager, log_manager, args)
+        elif args.command == 'orchestrate':
+            success = handle_orchestrate(service_manager, log_manager, args)
         else:
             parser.print_help()
             return 1

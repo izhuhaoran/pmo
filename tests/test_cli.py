@@ -210,21 +210,22 @@ class TestCLIInterface:
                 # 执行停止命令
                 result = handle_stop(mock_manager, ["service1"])
                 
-                # 验证停止方法被调用
-                mock_manager.stop.assert_called_once_with("service1")
-                
+                # 验证停止方法被调用（stop 调优参数显式透传，默认 None）
+                mock_manager.stop.assert_called_once_with(
+                    "service1", timeout=None, kill_rounds=None, kill_wait=None)
+
                 # 验证返回成功
                 assert result is True
-            
+
             # 测试停止所有服务
             mock_manager.stop.reset_mock()
             result = handle_stop(mock_manager, ["all"])
-            
+
             # 验证为所有运行的服务调用了停止方法
             assert mock_manager.stop.call_count == 2
             mock_manager.stop.assert_has_calls([
-                call("service1"),
-                call("service2")
+                call("service1", timeout=None, kill_rounds=None, kill_wait=None),
+                call("service2", timeout=None, kill_rounds=None, kill_wait=None)
             ])
             
             # 验证返回成功
@@ -298,13 +299,13 @@ class TestCLIInterface:
             args.lines = 20
             
             # 设置服务解析行为
-            with patch('pmo.cli.resolve_multiple_services', 
-                       return_value=["service1"]) as mock_resolve:
+            with patch('pmo.cli.resolve_remote_service_spec',
+                       side_effect=lambda m, spec: (None, [spec])) as mock_resolve:
                 # 执行日志命令
                 result = handle_log(mock_manager, mock_log_manager, args)
                 
                 # 验证服务解析被正确调用
-                mock_resolve.assert_called_once_with(mock_manager, ["service1"])
+                mock_resolve.assert_called_once_with(mock_manager, "service1")
                 
                 # 验证日志查看方法被调用
                 # 使用灵活断言，只检查关心的参数
@@ -320,8 +321,8 @@ class TestCLIInterface:
             # 测试不跟随模式
             args.no_follow = True
             mock_log_manager.tail_logs.reset_mock()
-            with patch('pmo.cli.resolve_multiple_services', 
-                       return_value=["service1"]) as mock_resolve:
+            with patch('pmo.cli.resolve_remote_service_spec',
+                       side_effect=lambda m, spec: (None, [spec])) as mock_resolve:
                 # 执行日志命令
                 result = handle_log(mock_manager, mock_log_manager, args)
                 
@@ -356,13 +357,13 @@ class TestCLIInterface:
             }
             
             # 设置服务解析行为
-            with patch('pmo.cli.resolve_multiple_services', 
-                       return_value=["service1", "service2"]) as mock_resolve:
+            with patch('pmo.cli.resolve_remote_service_spec',
+                       side_effect=lambda m, spec: (None, [spec])) as mock_resolve:
                 # 执行刷新命令
                 result = handle_flush(mock_manager, mock_log_manager, ["service1", "service2"])
                 
                 # 验证服务解析被正确调用
-                mock_resolve.assert_called_once_with(mock_manager, ["service1", "service2"])
+                assert mock_resolve.call_count == 2
                 
                 # 验证flush_logs方法被调用
                 mock_log_manager.flush_logs.assert_called_once_with(

@@ -11,6 +11,7 @@ A lightweight process manager inspired by PM2, but designed primarily for develo
 - Automatic `.env` file loading
 - **Pipeline**: sequential task execution with `pmo pipeline` or YAML `pipeline:` field
 - **Sweep**: parametric sweep via `pipeline_sweep:` — auto-generates sub-tasks from variable combinations
+- **Orchestration groups**: `ready` probe + `pipeline_after_ready` + `stop_after_pipeline` — start a service, wait until it is ready, run benchmark pipelines against it, then stop it (or keep it waiting)
 - Multi-machine support with hostname-specific directories (for shared NAS environments)
 
 ## Installation
@@ -69,6 +70,7 @@ pmo status   [all | service-name | service-id]
 pmo dry-run  [all | service-name | service-id]
 pmo ls
 pmo pipeline <task1> <task2> ... [--sleep N] [--flush] [--poll-interval N]
+pmo orchestrate <group>   # internal: generated cmd of ready/pipeline groups
 ```
 
 ## Configuration
@@ -99,6 +101,13 @@ The `pmo.yml` file supports two formats:
 | `stop_timeout` | Seconds to wait for graceful SIGTERM exit before SIGKILL (default: 5) |
 | `stop_kill_rounds` | Max number of SIGKILL (-9) rounds for stuck processes (default: 3) |
 | `stop_kill_wait` | Seconds to wait after each SIGKILL (-9) round (default: 3) |
+| `ready` | One-shot readiness probe command, retried by PMO until it exits 0 (e.g. `bash check_vllm_ready.sh`) |
+| `ready_url` | Convenience alternative to `ready`: probe this URL with `curl --fail` (e.g. `http://host:8000/health`) |
+| `ready_timeout` | Seconds to keep probing before giving up (default: 600) |
+| `ready_poll_interval` | Seconds between probe attempts (default: 2) |
+| `ready_probe_timeout` | Per-probe subprocess timeout in seconds (default: 10) |
+| `pipeline_after_ready` | List of tasks to run sequentially once the service is ready |
+| `stop_after_pipeline` | `true` (default): stop the service after the pipeline completes; `false`: keep the service and wait |
 
 ### Stopping Services
 
@@ -192,7 +201,9 @@ server-dev:
 ### Pipeline (Sequential Execution)
 
 Run multiple tasks one after another. Each task is started, waited on until it
-finishes, stopped (cleanup), then the next task starts.
+finishes, stopped (cleanup), then the next task starts. A task exiting
+**non-zero** (failure, or an external `pmo stop`) aborts the sequence, so a
+stopped/failed group also aborts any outer pipeline waiting on it.
 
 **CLI usage:**
 
@@ -268,6 +279,11 @@ Sub-tasks are named after the task itself: `_tp_sweep__TP_1` ...
 Each sub-task gets the corresponding env var override and a unique `exp_name`
 for distinguishable log files.
 
+If two sweeps share the same extends target (e.g. `bench_tp2` extends
+`bench`), the second sweep's sub-tasks fall back to `_{task}__{suffix}`
+(`_bench_tp2__TP_1`, ...) so they never overwrite the first sweep's
+sub-tasks; each sweep keeps its own env / `exp_name` labels.
+
 **Multi-variable (cartesian product):**
 
 ```yaml
@@ -290,6 +306,71 @@ pmo logs tp_sweep     # view orchestrator progress
 pmo ls                # see sweep + sub-task statuses
 pmo stop tp_sweep     # interrupt (cleans up current sub-task)
 ```
+
+### Orchestration Groups (Serve -> Ready -> Pipeline -> Stop)
+
+A task with `ready` (or `ready_url`) and/or `pipeline_after_ready` becomes an
+**orchestration group**. `pmo start <group>` asynchronously launches a wrapper
+that:
+
+1. starts the real service as the generated sub-task `_<group>__service`
+   (same `cmd`/`env`/`cwd`, own log file);
+2. retries the one-shot `ready` probe until it exits 0, up to `ready_timeout`
+   (PMO owns the retry loop and the timeout; the probe checks once). If the
+   service process dies before becoming ready, the group aborts;
+3. runs `pipeline_after_ready` tasks sequentially (same semantics as
+   `pipeline`, including sweep-expanded tasks and non-zero-exit abort). The
+   tasks inherit the group's env (host, port, model, ...), since the wrapper
+   runs with the group environment;
+4. `stop_after_pipeline: true` (default): stops the service once the pipeline
+   completes and exits 0. `false`: keeps the service running and waits until
+   it exits or the group is stopped. A failing pipeline always stops the
+   service and exits non-zero.
+
+```yaml
+run_serve_base:
+  cmd: exec bash run_vllm_serve.sh
+  ready: bash check_vllm_ready.sh   # one-shot probe; PMO retries
+  ready_timeout: 1200
+  merge_logs: true
+  log_with_timestamp: true
+
+run_serve_and_bench_base:
+  extends: run_serve_base
+  pipeline_after_ready: [bench_example]
+  stop_after_pipeline: true
+  pipeline_sleep: 0
+  pipeline_poll_interval: 1
+
+bench_example:
+  cmd: exec bash bench_vllm.sh
+  env:
+    exp_name: tp1
+  pipeline_sweep:                   # 2 x 2 settings, sequential, one log each
+    bench_concurrency: [1, 32]
+    bench_outlen: [128, 512]
+  merge_logs: true
+  log_with_timestamp: true
+
+experiments:                        # serve -> ready -> benches -> stop, per group
+  pipeline: [run_serve_and_bench_tp1, run_serve_and_bench_tp2]
+```
+
+Operations:
+
+```bash
+pmo start run_serve_and_bench_example   # async: serve -> ready -> all benches -> stop
+pmo logs run_serve_and_bench_example    # orchestration log (ready wait, pipeline progress)
+pmo logs _run_serve_and_bench_example__service   # the actual service log
+pmo stop run_serve_and_bench_example    # stop the whole group (service + running bench)
+```
+
+Stopping the public group name stops the wrapper **and** its sub-tasks
+(service, pipeline tasks, sweep children), even if the wrapper was killed
+before its cleanup ran. A manual stop exits the group non-zero, which aborts
+any outer `pipeline` (later experiment groups are not started). A `ready`-only
+group (no `pipeline_after_ready`) simply starts the service, logs readiness,
+and keeps waiting.
 
 ### Multi-machine Support
 

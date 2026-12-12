@@ -30,6 +30,22 @@ if '.pyw' not in mimetypes.types_map:
 
 logger = logging.getLogger(__name__)
 
+# Keys that turn a plain cmd task into a serve -> ready -> pipeline -> stop
+# orchestration group. The public task runs a `pmo orchestrate` wrapper; the
+# original cmd runs as the generated sub-task `_<name>__service`.
+ORCHESTRATION_KEYS = (
+    "ready", "ready_url", "ready_timeout", "ready_poll_interval",
+    "ready_probe_timeout", "pipeline_after_ready", "stop_after_pipeline",
+)
+# Pipeline control keys consumed by the wrapper / generated pipeline cmd.
+PIPELINE_CONTROL_KEYS = ("pipeline_sleep", "pipeline_flush", "pipeline_poll_interval")
+
+# Defaults for the readiness probe loop (PMO owns retries and the timeout).
+DEFAULT_READY_TIMEOUT = 600        # seconds to keep probing before giving up
+DEFAULT_READY_POLL_INTERVAL = 2    # seconds between probe attempts
+DEFAULT_READY_PROBE_TIMEOUT = 10   # per-probe subprocess timeout (seconds)
+
+
 class ReadableYamlDumper(yaml.SafeDumper):
     """YAML dumper tuned for readable log output."""
 
@@ -64,6 +80,8 @@ class ServiceManager:
         self.restarts = {}
         # 存储从.env文件加载的环境变量
         self.dotenv_vars = {}
+        # 正在停止的服务名，防止编排家族递归 stop 重入
+        self._stopping = set()
         self._ensure_dirs()
         # 加载.env文件
         self._load_dotenv()
@@ -200,12 +218,36 @@ class ServiceManager:
                     logger.error(f"Error resolving extends for service '{name}': {e}")
 
             # Step 4: expand pipeline_sweep into sub-tasks + pipeline
+            taken_names = set(resolved.keys())
             for name in list(resolved.keys()):
                 conf = resolved[name]
                 if "pipeline_sweep" in conf:
                     extends_name = raw_config.get(name, {}).get("extends", name)
-                    sub_tasks = self._expand_sweep(name, extends_name, conf)
+                    sub_tasks = self._expand_sweep(name, extends_name, conf, taken=taken_names)
+                    taken_names.update(sub_tasks.keys())
                     resolved.update(sub_tasks)
+
+            # Step 4b: expand ready / pipeline_after_ready groups into an
+            # orchestration wrapper cmd + a `_{name}__service` sub-task that
+            # keeps the original cmd/env. The wrapper (pmo orchestrate) waits
+            # for ready, runs pipeline_after_ready, then stops or keeps the
+            # service according to stop_after_pipeline.
+            for name in list(resolved.keys()):
+                conf = resolved[name]
+                if "pipeline" in conf or "cmd" not in conf:
+                    continue
+                if not any(k in conf for k in ORCHESTRATION_KEYS):
+                    continue
+                sub_name = f"_{name}__service"
+                if sub_name in resolved:
+                    logger.warning(f"Service '{name}': sub-task '{sub_name}' already exists, "
+                                   f"skipping orchestration expansion.")
+                    continue
+                resolved[sub_name] = {
+                    k: v for k, v in conf.items()
+                    if k not in ORCHESTRATION_KEYS and k not in PIPELINE_CONTROL_KEYS
+                }
+                conf["cmd"] = self._build_orchestrate_cmd(name)
 
             # Step 5: convert pipeline -> cmd, validate
             validated_config = {}
@@ -225,11 +267,16 @@ class ServiceManager:
             logger.error(f"Error loading configuration: {str(e)}")
             return {}
     
-    def _expand_sweep(self, name: str, extends_name: str, config: Dict) -> Dict[str, Dict]:
+    def _expand_sweep(self, name: str, extends_name: str, config: Dict,
+                      taken: Optional[set] = None) -> Dict[str, Dict]:
         """Expand a sweep task into sub-tasks. Mutates config to become a pipeline task.
 
         Sub-tasks are named ``_{extends_name}__{suffix}`` so the lineage is
-        clear when browsing ``pmo ls``.
+        clear when browsing ``pmo ls``. ``taken`` carries names already used
+        by other services / earlier sweeps: two sweeps sharing the same
+        extends target (e.g. ``bench_tp2`` extends ``bench``) must not
+        overwrite each other's sub-tasks, so collisions fall back to
+        ``_{name}__{suffix}``.
 
         Returns:
             Dict of generated sub-task name -> config.
@@ -237,6 +284,7 @@ class ServiceManager:
         import copy
         import itertools
 
+        taken = set(taken or ())
         sweep_vars = config.pop("pipeline_sweep")
 
         # Preserve pipeline control fields
@@ -259,9 +307,13 @@ class ServiceManager:
             suffix = "_".join(f"{var}_{val}" for var, val in zip(var_names, combo))
             sub_name = f"_{extends_name}__{suffix}"
 
-            # Deduplicate if another sweep already generated the same name
-            if sub_name in sub_tasks:
-                sub_name = f"_{name}__{extends_name}__{suffix}"
+            # Deduplicate against this sweep and any previously taken name
+            if sub_name in sub_tasks or sub_name in taken:
+                sub_name = f"_{name}__{suffix}"
+            dedup = 2
+            while sub_name in sub_tasks or sub_name in taken:
+                sub_name = f"_{name}__{suffix}_{dedup}"
+                dedup += 1
 
             sub_config = copy.deepcopy(base_config)
             if "env" not in sub_config:
@@ -311,6 +363,24 @@ class ServiceManager:
         if flush_flag:
             parts.append("--flush")
         return " ".join(shlex.quote(p) for p in parts)
+
+    def _build_orchestrate_cmd(self, name: str) -> str:
+        """Build the wrapper command for a serve -> ready -> pipeline group."""
+        import shlex
+        parts = [
+            sys.executable, "-m", "pmo.cli",
+            "-f", os.path.abspath(self.config_path),
+            "orchestrate", name,
+        ]
+        return " ".join(shlex.quote(p) for p in parts)
+
+    def build_service_env(self, config: Dict[str, Any]) -> Dict[str, str]:
+        """Effective env for a service (priority: config.env > .env > os.environ)."""
+        env = dict(os.environ)
+        env.update(self._normalize_env_vars(self.dotenv_vars))
+        if "env" in config and isinstance(config["env"], dict):
+            env.update(self._normalize_env_vars(config["env"]))
+        return env
 
     def get_pid_file(self, service_name: str) -> Path:
         """Get the path to a service's PID file."""
@@ -473,6 +543,17 @@ class ServiceManager:
     def is_running(self, service_name: str) -> bool:
         """Check if a service is running."""
         return self.get_service_pid(service_name) is not None
+
+    def is_alive(self, service_name: str) -> bool:
+        """Like is_running, but excludes zombie/defunct processes.
+
+        A detached child that exited but has not been reaped yet still answers
+        os.kill(pid, 0); orchestration loops must treat it as dead.
+        """
+        pid = self.get_service_pid(service_name)
+        if pid is None:
+            return False
+        return bool(self._active_pids([pid]))
     
     def get_service_names(self) -> List[str]:
         """Get list of configured service names."""
@@ -555,11 +636,7 @@ class ServiceManager:
             return False
         # Prepare environment variables (优先级: config.env > .env > os.environ)
         from pmo.util import substitute_env_vars
-        env = dict(os.environ)
-        env.update(self._normalize_env_vars(self.dotenv_vars))
-        if "env" in config and isinstance(config["env"], dict):
-            config_env = self._normalize_env_vars(config["env"])
-            env.update(config_env)
+        env = self.build_service_env(config)
         # 环境变量替换: 支持 ${VAR}、${VAR:-default} 语法
         cmd = substitute_env_vars(cmd, env)
         # Prepare working directory
@@ -588,6 +665,8 @@ class ServiceManager:
             
             # 打印命令但不执行
             console.print(f"[bold cyan]{service_name}[/]: {cmd_str}")
+            # 编排组额外展示底层 service 命令、ready 探针和流水线计划
+            self._print_orchestration_plan(service_name, config)
             return True
         
         # 非dry-run模式下的实际执行代码
@@ -692,6 +771,42 @@ class ServiceManager:
             logger.error(f"Failed to start service '{service_name}': {str(e)}")
             return False
     
+    def _print_orchestration_plan(self, service_name: str, config: Dict) -> None:
+        """Dry-run detail for orchestration groups: the real service command,
+        the ready probe and the after-ready pipeline plan."""
+        from rich.markup import escape
+        from pmo.util import substitute_env_vars
+        sub_name = f"_{service_name}__service"
+        if sub_name not in self.services:
+            return
+        sub_conf = self.services[sub_name]
+        sub_env = self.build_service_env(sub_conf)
+        sub_cmd = substitute_env_vars(sub_conf.get("cmd", ""), sub_env)
+        console.print(f"[dim]  service sub-task: {escape(sub_name)}[/]")
+        console.print(f"[dim]    cmd: {escape(sub_cmd)}[/]")
+        ready_cmd = config.get("ready")
+        if not ready_cmd and config.get("ready_url"):
+            ready_cmd = ("curl --fail --silent --show-error --output /dev/null "
+                         f"--max-time 2 {config['ready_url']}")
+        if ready_cmd:
+            console.print(
+                f"[dim]  ready: {escape(str(ready_cmd))} "
+                f"(timeout={config.get('ready_timeout', DEFAULT_READY_TIMEOUT)}s, "
+                f"poll={config.get('ready_poll_interval', DEFAULT_READY_POLL_INTERVAL)}s)[/]"
+            )
+        tasks = config.get("pipeline_after_ready") or []
+        if isinstance(tasks, str):
+            tasks = [t.strip() for t in tasks.split(",")]
+        if tasks:
+            console.print(f"[dim]  pipeline_after_ready: {escape(', '.join(tasks))}[/]")
+            for t in tasks:
+                children = (self.services.get(t, {}) or {}).get("pipeline") or []
+                if isinstance(children, str):
+                    children = [c.strip() for c in children.split(",")]
+                for c in children:
+                    console.print(f"[dim]    - {escape(str(c))}[/]")
+            console.print(f"[dim]  stop_after_pipeline: {bool(config.get('stop_after_pipeline', True))}[/]")
+
     def _backup_log_file(self, log_path: Path):
         """
         Backs up a log file by adding a numeric suffix.
@@ -720,6 +835,53 @@ class ServiceManager:
 
     def stop(self, service_name: str, timeout: Optional[int] = None,
              kill_rounds: Optional[int] = None, kill_wait: Optional[int] = None) -> bool:
+        """Stop a service and any orchestration sub-tasks it owns.
+
+        Wraps `_stop_tree` (the process-tree kill). For a serve -> ready ->
+        pipeline group or a pipeline/sweep wrapper, the generated sub-tasks
+        run in their own sessions, so killing the wrapper's tree alone can
+        leak them (e.g. the wrapper was SIGKILLed before its cleanup handler
+        ran). After the tree stop, also stop every recorded family member —
+        the `_...__service` sub-task, `pipeline_after_ready` tasks and
+        `pipeline` children — recursively. Idempotent and re-entrancy safe.
+        """
+        if service_name in self._stopping:
+            return True
+        self._stopping.add(service_name)
+        try:
+            result = self._stop_tree(service_name, timeout, kill_rounds, kill_wait)
+            self._stop_orchestration_members(service_name)
+            return result
+        finally:
+            self._stopping.discard(service_name)
+
+    def _orchestration_members(self, service_name: str) -> List[str]:
+        """Direct sub-tasks owned by a group / pipeline task (non-recursive)."""
+        conf = self.services.get(service_name, {}) or {}
+        members = []
+        sub_name = f"_{service_name}__service"
+        if sub_name in self.services:
+            members.append(sub_name)
+        after_ready = conf.get("pipeline_after_ready") or []
+        if isinstance(after_ready, str):
+            after_ready = [t.strip() for t in after_ready.split(",")]
+        pipeline = conf.get("pipeline") or []
+        if isinstance(pipeline, str):
+            pipeline = [t.strip() for t in pipeline.split(",")]
+        for t in list(after_ready) + list(pipeline):
+            if t in self.services and t not in members:
+                members.append(t)
+        return members
+
+    def _stop_orchestration_members(self, service_name: str) -> None:
+        """Best-effort cleanup of orchestration sub-tasks (orphans included)."""
+        for member in self._orchestration_members(service_name):
+            if self.is_running(member):
+                logger.info(f"Stopping orchestration sub-task '{member}' of '{service_name}'")
+                self.stop(member)
+
+    def _stop_tree(self, service_name: str, timeout: Optional[int] = None,
+                   kill_rounds: Optional[int] = None, kill_wait: Optional[int] = None) -> bool:
         """Stop a service by recursively killing its whole process tree.
 
         Gather the root process and all of its descendants, send SIGTERM to the
