@@ -377,6 +377,11 @@ class ServiceManager:
     def build_service_env(self, config: Dict[str, Any]) -> Dict[str, str]:
         """Effective env for a service (priority: config.env > .env > os.environ)."""
         env = dict(os.environ)
+        # Strip parent SSH session markers so detached child `/bin/sh -c`
+        # shells (when `/bin/sh` wraps `/bin/bash` with SHLVL=0) do not trigger
+        # GNU Bash's SSH_SOURCE_BASHRC and overwrite YAML env (e.g. PYTHONPATH).
+        env.pop("SSH_CLIENT", None)
+        env.pop("SSH2_CLIENT", None)
         env.update(self._normalize_env_vars(self.dotenv_vars))
         if "env" in config and isinstance(config["env"], dict):
             env.update(self._normalize_env_vars(config["env"]))
@@ -670,9 +675,7 @@ class ServiceManager:
             return True
         
         # 非dry-run模式下的实际执行代码
-        env_copy = os.environ.copy()
-        if env:
-            env_copy.update(env)
+        env_copy = dict(env)
 
         # 检查是否启用日志合并, 时间戳和日志备份
         merge_logs = config.get('merge_logs', False)

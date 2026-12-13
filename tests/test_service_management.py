@@ -179,3 +179,26 @@ class TestServiceManagement:
             # 确保两个服务都被尝试重启
             service_names = set([call[0][0] for call in mock_restart.call_args_list])
             assert service_names == {'test-echo', 'test-sleep'}
+
+    @patch('subprocess.Popen')
+    def test_start_strips_inherited_ssh_client_markers(self, mock_popen, basic_config_file, monkeypatch):
+        """TC2.7: 后台服务剥离继承的 SSH_CLIENT/SSH2_CLIENT 防止触发 SSH_SOURCE_BASHRC 清空 PYTHONPATH"""
+        mock_process = MagicMock()
+        mock_process.pid = 54321
+        mock_popen.return_value = mock_process
+
+        monkeypatch.setenv('SSH_CLIENT', '10.0.0.1 12345 22')
+        monkeypatch.setenv('SSH2_CLIENT', '10.0.0.1 12345 22')
+
+        manager = ServiceManager(config_path=basic_config_file)
+        manager.services['test-echo']['env'] = {'PYTHONPATH': '/custom/vllm'}
+        assert manager.start('test-echo') is True
+
+        popen_env = mock_popen.call_args.kwargs['env']
+        assert 'SSH_CLIENT' not in popen_env
+        assert 'SSH2_CLIENT' not in popen_env
+        assert popen_env['PYTHONPATH'] == '/custom/vllm'
+
+        # 显式在 YAML env 中配置时仍保留
+        explicit_env = manager.build_service_env({'env': {'SSH_CLIENT': 'explicit'}})
+        assert explicit_env['SSH_CLIENT'] == 'explicit'
